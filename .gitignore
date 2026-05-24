@@ -66,3 +66,7 @@ kms/crate/server/src/tests/google_cse/cse_test.sh
 .env
 *.env.local
 crate/server/src/tests/google_cse/cse_test.sh
+
+.env
+*.env.local
+crate/server/src/tests/google_cse/cse_test.sh
