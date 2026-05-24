@@ -1,0 +1,90 @@
+# syntax=docker/dockerfile:1.7
+
+ARG RUST_VERSION=1-bookworm
+ARG KMS_FEATURES=non-fips
+
+FROM rust:${RUST_VERSION} AS rust-base
+
+WORKDIR /app
+
+ENV OPENSSL_NO_VENDOR=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    clang \
+    cmake \
+    curl \
+    libssl-dev \
+    make \
+    perl \
+    pkg-config \
+    protobuf-compiler \
+    && rm -rf /var/lib/apt/lists/*
+
+
+FROM rust-base AS ui-builder
+
+RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN rustup target add wasm32-unknown-unknown \
+    && cargo install wasm-pack --locked \
+    && npm install -g pnpm@10.17.1
+
+COPY . .
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/app/target \
+    cd ui && pnpm install --frozen-lockfile && pnpm run build
+
+
+FROM rust-base AS kms-builder
+
+ARG KMS_FEATURES
+
+COPY . .
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/app/target \
+    cargo build --release --bin cosmian_kms --features "${KMS_FEATURES}" \
+    && cp target/release/cosmian_kms /tmp/cosmian_kms \
+    && openssl_runtime_dir="$(find target -maxdepth 1 -type d -name 'openssl-*' | head -n 1)" \
+    && test -n "${openssl_runtime_dir}" \
+    && mkdir -p /tmp/app-target \
+    && cp -a "${openssl_runtime_dir}" /tmp/app-target/
+
+
+FROM debian:bookworm-slim AS runtime
+
+WORKDIR /app
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    libssl3 \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --create-home --home-dir /home/kms --shell /usr/sbin/nologin kms \
+    && mkdir -p /data \
+    && chown -R kms:kms /data /app
+
+COPY --from=kms-builder /tmp/cosmian_kms /usr/local/bin/cosmian_kms
+COPY --from=kms-builder /tmp/app-target /app/target
+COPY --from=ui-builder /app/ui/dist /app/ui/dist
+
+RUN openssl_runtime_dir="$(find /app/target -maxdepth 1 -type d -name 'openssl-*' | head -n 1)" \
+    && test -n "${openssl_runtime_dir}" \
+    && mkdir -p /opt/cosmian \
+    && cp -a "${openssl_runtime_dir}" /opt/cosmian/openssl \
+    && chown -R kms:kms /opt/cosmian /app/target
+
+USER kms
+
+ENV OPENSSL_MODULES=/opt/cosmian/openssl/lib/ossl-modules
+
+EXPOSE 9998
+
+ENTRYPOINT ["cosmian_kms"]
+CMD ["--database-type", "sqlite", "--sqlite-path", "/data/cosmian-kms.sqlite", "--ui-index-html-folder", "/app/ui/dist"]

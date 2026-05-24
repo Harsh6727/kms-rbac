@@ -1,0 +1,20 @@
+{
+  "spec_version": "1.0.0",
+  "build": {
+    "variant": "non-fips",
+    "derivation": "kms-server-non-fips-static-openssl",
+    "output_path": "/nix/store/3hlcwzzhzad2ljys0953ahhk2ri78042-cosmian-kms-server-5.22.0",
+    "timestamp": "2026-05-06T15:09:02Z",
+    "generator": {
+      "tool": "sbomnix",
+      "version": "v1.7.4"
+    }
+  },
+  "component_count": 5,
+  "vulnerability_count": 21,
+  "notes": [
+    "OpenSSL is statically linked in the binary",
+    "All dependencies are from Nix store with pinned versions",
+    "SBOM reflects the exact Nix build output (derivation closure)"
+  ]
+}

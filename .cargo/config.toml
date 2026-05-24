@@ -1,0 +1,24 @@
+[alias]
+# Check for formatting
+format = "fmt --all -- --check"
+
+# Build all features, all targets and all binaries
+build-all = "build --workspace --all-targets --all-features --bins"
+build-all-release = "build --release --workspace --all-targets --all-features --bins"
+
+# Test FIPS and non-FIPS builds
+test-fips = "test --lib --workspace"
+test-non-fips = "test --lib --workspace --features non-fips"
+
+# Run Clippy on all code paths
+clippy-all = "clippy --workspace --all-targets --all-features -- -D warnings"
+
+# Run coverage
+coverage = "tarpaulin --release -v -f -t 1800 --out Xml --ignore-tests --exclude-files resources/* apps/*"
+
+# Find unused dependencies
+deps = "udeps --workspace --all-targets --all-features --backend depinfo"
+
+# Publish dry-run helpers (allow dirty tree during local checks)
+publish-dry = "publish --dry-run --workspace --allow-dirty"
+publish-dry-crate = "publish --dry-run --allow-dirty"

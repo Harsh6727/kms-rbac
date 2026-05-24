@@ -1,0 +1,68 @@
+# Rust / Cargo
+target/
+.cargo_check/
+rustc-ice*.txt
+crate/server/Cargo.toml.bak
+vendor/
+
+# Security / Secrets
+data/keys
+.env
+audit-results
+
+# Runtime Artifacts / Local Data
+data/html
+crate/cli/*.sqlite
+http_cache.sqlite
+**/*cosmian-kms*
+**/*cosmian-kms/sqlite-data*
+**/data/private
+**/data/public
+**/data/shared
+result*
+sbom.*
+resources/cli.zip
+.cache
+
+# HSM / Crypto Libraries
+.openssl
+resources/tarballs/openssl-3.1.2.tar.gz
+.utimaco
+.softhsm2*
+*.xz*
+
+# UI / Node
+node_modules/
+crate/server/ui*
+ui_non_fips/
+ui/test-results
+
+# OS / IDE / AI Tools
+.DS_Store
+._*
+.idea/
+.vscode/
+*.swp
+.history/
+.aider/
+.claude
+.agent/
+.agents/
+.qwen/
+QWEN.md
+
+# Misc
+TODO.md
+.venv/
+.local
+**/*__pycache__*
+run.sh
+
+# Windows (vcpkg OpenSSL)
+vcpkg_installed/
+
+kms/crate/server/src/tests/google_cse/cse_test.sh
+
+.env
+*.env.local
+crate/server/src/tests/google_cse/cse_test.sh

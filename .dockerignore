@@ -1,0 +1,17 @@
+.env
+.env.*
+!.env.example
+
+target
+ui/node_modules
+ui/dist
+ui/src/wasm/pkg
+
+.git
+.github
+.vscode
+
+cosmian-kms
+*.sqlite
+*.db
+*.log

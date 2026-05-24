@@ -1,0 +1,227 @@
+use cosmian_kms_server_database::reexport::{
+    cosmian_kmip::{
+        kmip_0::kmip_types::{ErrorReason, State},
+        kmip_2_1::KmipOperation,
+        time_normalize,
+    },
+    cosmian_kms_interfaces::ObjectWithMetadata,
+};
+use cosmian_logger::{trace, warn};
+
+use crate::{core::KMS, error::KmsError, middlewares::AuthenticatedUser, result::KResult};
+
+// TODO This function should probably not be a free-standing function KMS side,
+// and should be refactored as part of the Database,
+
+/// Retrieve a single object for a given operation type
+/// or the Get operation if not found.
+///
+/// When tags are provided, the function will return the first object
+/// that matches the tags and the operation type.
+///
+/// This function assumes that if the user can `Get` the object,
+/// it can then also perform any other operation with it.
+pub(crate) async fn retrieve_object_for_operation(
+    uid_or_tags: &str,
+    operation_type: KmipOperation,
+    kms: &KMS,
+    auth_user: &AuthenticatedUser,
+) -> KResult<ObjectWithMetadata> {
+    let user = &auth_user.username;
+    trace!(
+        "uid_or_tags: {uid_or_tags:?}, user: {user}, \
+         operation_type: {operation_type:?}"
+    );
+
+    for owm in kms.database.retrieve_objects(uid_or_tags).await?.values() {
+        trace!("Checking key with ID: {}", owm.id());
+        let state = owm.state();
+        // Allow retrieval based on state and operation semantics.
+        // Rules:
+        // - Active / PreActive: always retrievable.
+        // - Compromised: permitted for Get / Export / GetAttributes (profiling vectors inspect attrs post-revoke).
+        // - Destroyed / Destroyed_Compromised: ONLY permit GetAttributes so clients can read lifecycle state.
+        let state_allows = match state {
+            State::Active | State::PreActive | State::Deactivated => true,
+            State::Compromised => matches!(
+                operation_type,
+                KmipOperation::Get | KmipOperation::Export | KmipOperation::GetAttributes
+            ),
+            State::Destroyed | State::Destroyed_Compromised => {
+                // KMIP profiles expect Get on a destroyed object to return OperationFailed / ObjectDestroyed
+                // rather than ObjectNotFound. We therefore allow retrieval for Get so the operation layer
+                // can emit the correct Object_Destroyed error (BL-M-8-21 vector). Still restrict other
+                // operations besides GetAttributes and Get.
+                matches!(
+                    operation_type,
+                    KmipOperation::Get | KmipOperation::GetAttributes
+                )
+            }
+        };
+        if !state_allows {
+            trace!(
+                "state_allows: {state_allows}: state: {state}, operation_type: {operation_type}"
+            );
+            continue;
+        }
+
+        if user_has_permission(auth_user, Some(owm), &operation_type, kms).await? {
+            trace!(
+                "User {user} has permission for operation {operation_type:?} on object {}",
+                owm.id()
+            );
+            let mut owm = owm.to_owned();
+            // Compute effective state with lifecycle precedence:
+            // - If the DB marks the object as Destroyed / Destroyed_Compromised / Compromised / Deactivated,
+            //   NEVER override it with attribute-level values.
+            // - Otherwise (Active/PreActive), prefer attribute PreActive when present to satisfy
+            //   profile vectors that keep objects PreActive until explicit Activate.
+            let attr_state = owm.attributes().state;
+            let effective_state = match state {
+                State::Destroyed
+                | State::Destroyed_Compromised
+                | State::Compromised
+                | State::Deactivated
+                | State::Active => state, // never downgrade Active to PreActive
+                State::PreActive => attr_state.unwrap_or(State::PreActive),
+            };
+            // Synchronize both external attributes and embedded object attributes to effective state
+            owm.attributes_mut().state = Some(effective_state);
+            if let Ok(ref mut attributes) = owm.object_mut().attributes_mut() {
+                attributes.state = Some(effective_state);
+            }
+
+            // KMIP 2.1 Auto-activation: Automatically activate PreActive objects when activation_date has passed
+            // This ensures the database state stays synchronized with the object's actual lifecycle state
+            if effective_state == State::PreActive {
+                // Check if activation_date is set and has passed
+                let activation_date = owm.attributes().activation_date.or_else(|| {
+                    // Fallback to object's attributes if not in metadata
+                    owm.object()
+                        .attributes()
+                        .ok()
+                        .and_then(|attrs| attrs.activation_date)
+                });
+
+                if let Some(activation_date) = activation_date {
+                    let now = time_normalize()?;
+                    if activation_date <= now {
+                        // Activation date has passed, automatically transition to Active
+                        trace!(
+                            "Auto-activating object {} (activation_date {} <= now {})",
+                            owm.id(),
+                            activation_date,
+                            now
+                        );
+
+                        // Update state in both the object attributes and metadata
+                        owm.attributes_mut().state = Some(State::Active);
+                        if let Ok(ref mut attributes) = owm.object_mut().attributes_mut() {
+                            attributes.state = Some(State::Active);
+                        }
+
+                        // Persist the state change to database
+                        // Note: We do this synchronously to ensure consistency, but log errors
+                        // rather than failing the retrieval if the update fails
+                        if let Err(e) = kms.database.update_state(owm.id(), State::Active).await {
+                            warn!(
+                                "Failed to persist auto-activation of object {}: {}",
+                                owm.id(),
+                                e
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Automatic object unwrapping (if object type is not filtered)
+            // Skip unwrapping for destroyed objects as they have empty key material
+            if let Some(defaults) = &kms.params.default_unwrap_types {
+                if defaults.contains(&owm.object().object_type())
+                    && state != State::Destroyed
+                    && state != State::Destroyed_Compromised
+                {
+                    let unwrapped_object = kms.get_unwrapped(owm.id(), owm.object(), user).await?;
+                    owm.set_object(unwrapped_object);
+                }
+            }
+
+            return Ok(owm);
+        }
+        trace!(
+            "User {user} does not have permission for operation {operation_type:?} on object {}",
+            owm.id()
+        );
+    }
+
+    Err(KmsError::Kmip21Error(
+        ErrorReason::Object_Not_Found,
+        format!("object not found for identifier {uid_or_tags}"),
+    ))
+}
+
+/// Check if a user has permission to perform an operation on an object.
+///  If the user is the owner of the object, it will always return true.
+///  If the user has the `Get` permission, it will always return true.
+///  Otherwise, it will check the permissions in the database.
+///  # Arguments
+///  * `user` - The user to check the permission for.
+///  * `owm` - The object to check the permission on.
+///  * `operation_type` - The operation to check the permission for.
+///  * `kms` - The KMS instance.
+///  * `params` - The extra store params.
+///  # Returns
+///  * `Ok(true)` if the user has permission to perform the operation on the object.
+///  * `Ok(false)` if the user does not have permission to perform the operation on the object.
+pub(crate) async fn user_has_permission(
+    auth_user: &AuthenticatedUser,
+    owm: Option<&ObjectWithMetadata>,
+    operation_type: &KmipOperation,
+    kms: &KMS,
+) -> KResult<bool> {
+    if !auth_user.rbac_enabled {
+        let id = match owm {
+            Some(object) if auth_user.username == object.owner() => return Ok(true),
+            Some(object) => object.id(),
+            None => "*",
+        };
+
+        let permissions = kms
+            .database
+            .list_user_operations_on_object(id, &auth_user.username, false)
+            .await?;
+        return Ok(permissions.contains(operation_type));
+    }
+
+    if !crate::rbac::allowlist::user_allows_operation(auth_user, operation_type) {
+        return Ok(false);
+    }
+
+    if crate::rbac::allowlist::is_system_admin(&auth_user.roles) {
+        return Ok(true);
+    }
+
+    if crate::rbac::allowlist::is_service_only(&auth_user.roles) {
+        let id = match owm {
+            Some(object) => object.id(),
+            None => return Ok(false),
+        };
+        let permissions = kms
+            .database
+            .list_user_operations_on_object(id, &auth_user.username, true)
+            .await?;
+        return Ok(permissions.contains(operation_type));
+    }
+
+    let id = match owm {
+        Some(object) if auth_user.username == object.owner() => return Ok(true),
+        Some(object) => object.id(),
+        None => "*",
+    };
+
+    let permissions = kms
+        .database
+        .list_user_operations_on_object(id, &auth_user.username, true)
+        .await?;
+    Ok(permissions.contains(operation_type))
+}

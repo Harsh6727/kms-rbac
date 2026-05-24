@@ -1,0 +1,31 @@
+mod azure_ekm;
+mod bulk_encrypt_decrypt_tests;
+#[cfg(feature = "non-fips")]
+mod cover_crypt_tests;
+#[cfg(feature = "non-fips")]
+mod curve_25519_tests;
+mod derive_key_tests;
+pub(crate) mod google_cse;
+mod health_endpoint;
+mod hsm;
+mod kmip_endpoints;
+#[cfg(feature = "non-fips")]
+mod kmip_messages;
+mod kmip_policy;
+#[cfg(feature = "non-fips")]
+mod kmip_server_tests;
+mod locate;
+#[cfg(feature = "non-fips")]
+mod migrate;
+mod ms_dke;
+mod mtls_db;
+mod secret_data_tests;
+mod security_regression;
+mod test_modify_attribute;
+pub(crate) mod test_set_attribute;
+mod test_sign;
+pub(crate) mod test_utils;
+pub(crate) mod test_validate;
+// ttlv_tests use P12 certificates for TLS client authentication, which is not FIPS-compliant
+#[cfg(feature = "non-fips")]
+mod ttlv_tests;

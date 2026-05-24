@@ -1,0 +1,1186 @@
+use std::collections::HashSet;
+
+#[cfg(feature = "non-fips")]
+use cosmian_kms_server_database::reexport::cosmian_kmip::kmip_0::kmip_types::CryptographicUsageMask;
+use cosmian_kms_server_database::reexport::{
+    cosmian_kmip::{
+        self,
+        kmip_0::kmip_types::{CertificateType, KeyWrapType, State},
+        kmip_2_1::{
+            extra::tagging::{
+                SYSTEM_TAG_CERTIFICATE, SYSTEM_TAG_OPAQUE_OBJECT, SYSTEM_TAG_PRIVATE_KEY,
+                SYSTEM_TAG_PUBLIC_KEY, SYSTEM_TAG_SECRET_DATA, SYSTEM_TAG_SYMMETRIC_KEY,
+            },
+            kmip_attributes::Attributes,
+            kmip_data_structures::KeyValue,
+            kmip_objects::{Certificate, Object, ObjectType, PrivateKey},
+            kmip_operations::{Import, ImportResponse},
+            kmip_types::{
+                CertificateAttributes, CryptographicAlgorithm, KeyFormatType, LinkType,
+                LinkedObjectIdentifier, UniqueIdentifier,
+            },
+        },
+        time_normalize,
+    },
+    cosmian_kms_crypto::openssl::{
+        kmip_private_key_to_openssl, kmip_public_key_to_openssl, openssl_certificate_to_kmip,
+        openssl_private_key_to_kmip, openssl_public_key_to_kmip,
+        openssl_x509_to_certificate_attributes,
+    },
+    cosmian_kms_interfaces::AtomicOperation,
+};
+use cosmian_logger::{debug, trace, warn};
+use openssl::x509::X509;
+use uuid::Uuid;
+
+use crate::{
+    core::{
+        KMS,
+        operations::validate::verify_crls,
+        retrieve_object_utils::user_has_permission,
+        wrapping::{unwrap_object, wrap_and_cache},
+    },
+    error::KmsError,
+    kms_bail,
+    result::KResult,
+};
+
+/// Import a new object
+pub(crate) async fn import(
+    kms: &KMS,
+    request: Import,
+    user: &crate::middlewares::AuthenticatedUser,
+    privileged_users: Option<Vec<String>>,
+) -> KResult<ImportResponse> {
+    trace!(
+        "Entering import KMIP operation: uid={}, object_type={}",
+        request.unique_identifier, request.object_type
+    );
+    // Unique identifiers starting with `[` are reserved for queries on tags
+    // see tagging
+    // For instance, a request for a unique identifier `[tag1]` will
+    // attempt to find a valid single object tagged with `tag1`
+    if request
+        .unique_identifier
+        .as_str()
+        .unwrap_or_default()
+        .starts_with('[')
+    {
+        kms_bail!("Importing objects with unique identifiers starting with `[` is not supported");
+    }
+
+    // To import an object, ensure the user has the `Create` access right.
+    // The `Create` right implicitly grants permission for Create, Import, and Register operations.
+    if let Some(users) = privileged_users {
+        let has_permission = user_has_permission(
+            user,
+            None,
+            &cosmian_kmip::kmip_2_1::KmipOperation::Create,
+            kms,
+        )
+        .await?;
+
+        if !has_permission && !users.iter().any(|u| u == user) {
+            kms_bail!(KmsError::Unauthorized(
+                "User does not have create access-right.".to_owned()
+            ))
+        }
+    }
+
+    // When replace_existing is requested with an explicit UID, verify the caller owns the
+    // target object. Without this check, any user with Create rights could overwrite another
+    // user's object. The ownership check must happen before any processing or cache mutation.
+    if request.replace_existing.unwrap_or(false) {
+        if let Some(uid_str) = request.unique_identifier.as_str().filter(|s| !s.is_empty()) {
+            if let Some(existing) = kms
+                .database
+                .retrieve_objects(uid_str)
+                .await?
+                .values()
+                .next()
+            {
+                if existing.owner() != user {
+                    kms_bail!(KmsError::Unauthorized(format!(
+                        "User '{user}' does not own object '{uid_str}' and cannot replace it"
+                    )));
+                }
+            }
+        }
+    }
+
+    // Determine lifecycle state per KMIP 2.1 spec (same as Register operation):
+    // - If ActivationDate is absent or in the future → PreActive state
+    // - If ActivationDate is present and <= now → Active state
+    let mut request = request;
+    let now = time_normalize()?;
+    let activation_allows_active = request.attributes.activation_date.is_some_and(|d| d <= now);
+    let mut desired_state = if activation_allows_active {
+        debug!(
+            "Import: activation_date={:?} <= now, setting state to Active",
+            request.attributes.activation_date
+        );
+        State::Active
+    } else {
+        debug!("Import: no activation_date or future date, setting state to PreActive");
+        State::PreActive
+    };
+
+    // For Active certificates, check CRL revocation status.
+    // If revoked, transition directly to Compromised instead of Active.
+    if desired_state == State::Active && request.object.object_type() == ObjectType::Certificate {
+        if let Object::Certificate(cosmian_kmip::kmip_2_1::kmip_objects::Certificate {
+            certificate_value,
+            ..
+        }) = &request.object
+        {
+            if let Ok(cert) = X509::from_der(certificate_value) {
+                match verify_crls(vec![cert], kms.params.proxy_params.as_ref()).await {
+                    Err(KmsError::Certificate(_)) => {
+                        debug!(
+                            "Import: certificate is revoked per CRL check, \
+                             setting state to Compromised"
+                        );
+                        desired_state = State::Compromised;
+                    }
+                    Err(e) => {
+                        // Network or other transient errors: log and proceed with Active
+                        warn!(
+                            "Import: CRL check could not be completed ({e}), \
+                             proceeding with {desired_state:?} state"
+                        );
+                    }
+                    Ok(_) => {}
+                }
+            }
+        }
+    }
+
+    request.attributes.state = Some(desired_state);
+    if let Ok(object_attributes) = request.object.attributes_mut() {
+        object_attributes.state = Some(desired_state);
+    }
+
+    // process the request based on the object type,
+    let (uid, operations) = match request.object.object_type() {
+        ObjectType::SymmetricKey => Box::pin(process_symmetric_key(kms, request, user)).await?,
+        ObjectType::Certificate => process_certificate(kms.vendor_id(), request)?,
+        ObjectType::PublicKey => Box::pin(process_public_key(kms, request, user)).await?,
+        ObjectType::PrivateKey => Box::pin(process_private_key(kms, request, user)).await?,
+        ObjectType::SecretData => Box::pin(process_secret_data(kms, request, user)).await?,
+        ObjectType::OpaqueObject => process_opaque_object(kms.vendor_id(), request)?,
+        x => {
+            return Err(KmsError::InvalidRequest(format!(
+                "Import is not yet supported for objects of type : {x}"
+            )));
+        }
+    };
+    // execute the operations
+    kms.database.atomic(user, &operations).await?;
+    // return the uid
+    debug!("Imported object with uid: {}", uid);
+    Ok(ImportResponse {
+        unique_identifier: UniqueIdentifier::TextString(uid),
+    })
+}
+
+/// If the user specified tags, we will use these and remove them from the request.
+/// else we will use the tags with the object attributes
+/// If no tags are found, an empty set is returned
+pub(super) fn recover_tags(
+    vendor_id: &str,
+    request_attributes: &Attributes,
+    object: &Object,
+) -> HashSet<String> {
+    // extract the tags from the request attributes
+    let mut tags = request_attributes.get_tags(vendor_id);
+    if !tags.is_empty() {
+        // remove system tags starting with '_'
+        tags.retain(|t| !t.starts_with('_'));
+        return tags;
+    }
+    // try extracting the tags from the object attributes
+    if let Ok(key_block) = object.key_block() {
+        if let Some(KeyValue::Structure {
+            attributes: Some(attributes),
+            ..
+        }) = key_block.key_value.as_ref()
+        {
+            return attributes.get_tags(vendor_id);
+        }
+    }
+    HashSet::new()
+}
+
+pub(super) async fn process_symmetric_key(
+    kms: &KMS,
+    request: Import,
+    user: &crate::middlewares::AuthenticatedUser,
+) -> Result<(String, Vec<AtomicOperation>), KmsError> {
+    // check if the object will be replaced if it already exists
+    let replace_existing = request.replace_existing.unwrap_or(false);
+
+    // Generate a new UID if none is provided.
+    let uid = match request.unique_identifier.to_string() {
+        uid if uid.is_empty() => Uuid::new_v4().to_string(),
+        uid => uid,
+    };
+
+    let mut object = request.object;
+    // Unwrap the Object if required.
+    if request.key_wrap_type == Some(KeyWrapType::NotWrapped) {
+        unwrap_object(&mut object, kms, user).await?;
+    }
+
+    // Tag the object as a symmetric key
+    let mut tags = recover_tags(kms.vendor_id(), &request.attributes, &object);
+    tags.insert(SYSTEM_TAG_SYMMETRIC_KEY.to_owned());
+
+    // Request attributes will hold the final attributes of the object.
+    let mut attributes = request.attributes;
+    // force the object type to be SymmetricKey
+    attributes.object_type = Some(ObjectType::SymmetricKey);
+    // set the unique identifier
+    attributes.unique_identifier = Some(UniqueIdentifier::TextString(uid.clone()));
+
+    // set the tags in the attributes
+    attributes.set_tags(kms.vendor_id(), tags.clone())?;
+    // merge the object attributes with the request attributes without overwriting
+    // This will recover existing links, for instance
+    if let Ok(object_attributes) = object.key_block()?.attributes() {
+        attributes.merge(object_attributes, false);
+    }
+    // make sure we have a CryptographicAlgorithm set; default to AES
+    if attributes.cryptographic_algorithm.is_none() {
+        attributes.cryptographic_algorithm = Some(CryptographicAlgorithm::AES);
+    }
+
+    // Preserve the originally registered KeyFormatType for later Get semantics if not already set
+    // This allows the server to return the same plaintext representation (e.g., TransparentSymmetricKey)
+    // on a Get without an explicit key_format_type request, matching KMIP XML vectors like BL-M-3-21.
+    if attributes.key_format_type.is_none() {
+        if let Ok(kb) = object.key_block() {
+            attributes.key_format_type = Some(kb.key_format_type);
+        }
+    }
+
+    // Ensure InitialDate is always set when importing a symmetric key
+    if attributes.initial_date.is_none() {
+        attributes.initial_date = Some(time_normalize()?);
+    }
+
+    // force the usage mask to unrestricted if not in FIPS mode
+    #[cfg(feature = "non-fips")]
+    // In non-FIPS mode, if no CryptographicUsageMask has been specified,
+    // default to Unrestricted.
+    if attributes.cryptographic_usage_mask.is_none() {
+        attributes.set_cryptographic_usage_mask(Some(CryptographicUsageMask::Unrestricted));
+    }
+
+    // Replace updated attributes in the object structure.
+    if let Ok(key_block) = object.key_block_mut() {
+        if let Some(KeyValue::Structure {
+            attributes: attrs, ..
+        }) = key_block.key_value.as_mut()
+        {
+            *attrs = Some(attributes.clone());
+        }
+    }
+
+    // Wrap the object if requested by the user or on the server params
+    Box::pin(wrap_and_cache(
+        kms,
+        user,
+        &UniqueIdentifier::TextString(uid.clone()),
+        &mut object,
+    ))
+    .await?;
+
+    Ok((
+        uid.clone(),
+        vec![single_operation(
+            tags,
+            replace_existing,
+            object,
+            attributes,
+            uid,
+        )],
+    ))
+}
+
+pub(super) fn process_certificate(
+    vendor_id: &str,
+    request: Import,
+) -> Result<(String, Vec<AtomicOperation>), KmsError> {
+    // check if the object will be replaced if it already exists.
+    let replace_existing = request.replace_existing.unwrap_or(false);
+
+    // Tag the object as a certificate
+    let mut tags = recover_tags(vendor_id, &request.attributes, &request.object);
+    tags.insert(SYSTEM_TAG_CERTIFICATE.to_owned());
+
+    // The specification says that this should be DER bytes
+    let certificate_der_bytes = match request.object {
+        Object::Certificate(Certificate {
+            certificate_value, ..
+        }) => Ok(certificate_value),
+        o => Err(KmsError::Certificate(format!(
+            "invalid object type {:?} on import",
+            o.object_type()
+        ))),
+    }?;
+
+    // parse the certificate as an OpenSSL object to convert it to the pivot
+    let certificate = X509::from_der(&certificate_der_bytes)?;
+    // convert the certificate to a KMIP object
+    let object = openssl_certificate_to_kmip(&certificate)?;
+
+    // Set the unique identifier, if not provided, generate a new one
+    let uid = match request.unique_identifier.to_string() {
+        uid if uid.is_empty() => Uuid::new_v4().to_string(),
+        uid => uid,
+    };
+
+    // build attributes from the request attributes
+    let mut attributes = request.attributes;
+    attributes.certificate_type = Some(CertificateType::X509);
+    attributes.key_format_type = Some(KeyFormatType::X509);
+    attributes.object_type = Some(ObjectType::Certificate);
+    attributes.unique_identifier = Some(UniqueIdentifier::TextString(uid.clone()));
+    // set the certificate attributes
+    attributes.certificate_attributes = Some(openssl_x509_to_certificate_attributes(&certificate));
+    // Set Certificate Length as the DER length, per KMIP guidance
+    attributes.certificate_length = i32::try_from(certificate_der_bytes.len()).ok();
+    // set the tags in the attributes
+    attributes.set_tags(vendor_id, tags.clone())?;
+
+    // Merge the object attributes with the request attributes without overwriting
+    // Certificates do not hold attributes at this stage
+    if let Ok(object_attributes) = object.attributes() {
+        attributes.merge(object_attributes, false);
+    }
+
+    // Ensure InitialDate is set for imported certificates
+    if attributes.initial_date.is_none() {
+        attributes.initial_date = Some(time_normalize()?);
+    }
+
+    // if not in FIPS mode, set the CryptographicUsageMask to Unrestricted
+    #[cfg(feature = "non-fips")]
+    if attributes.cryptographic_usage_mask.is_none() {
+        attributes.cryptographic_usage_mask = Some(CryptographicUsageMask::Unrestricted);
+    }
+
+    Ok((
+        uid.clone(),
+        vec![single_operation(
+            tags,
+            replace_existing,
+            object,
+            attributes,
+            uid,
+        )],
+    ))
+}
+
+pub(super) async fn process_public_key(
+    kms: &KMS,
+    request: Import,
+    user: &crate::middlewares::AuthenticatedUser,
+) -> Result<(String, Vec<AtomicOperation>), KmsError> {
+    // check if the object will be replaced if it already exists
+    let replace_existing = request.replace_existing.unwrap_or(false);
+
+    let mut object = request.object;
+    // Unwrap the key_block if required.
+    {
+        if request.key_wrap_type == Some(KeyWrapType::NotWrapped) {
+            unwrap_object(&mut object, kms, user).await?;
+        }
+    }
+
+    // Tag the object as a public key
+    let mut tags = recover_tags(kms.vendor_id(), &request.attributes, &object);
+    tags.insert(SYSTEM_TAG_PUBLIC_KEY.to_owned());
+
+    // Set the unique identifier, if not provided, generate a new one
+    let uid = match request.unique_identifier.to_string() {
+        uid if uid.is_empty() => Uuid::new_v4().to_string(),
+        uid => uid,
+    };
+
+    // build the attributes from the request attributes
+    let mut attributes = request.attributes;
+    // Preserve original cryptographic parameters supplied by the client (e.g., PSS/SHA256)
+    let original_cp = attributes.cryptographic_parameters.clone();
+    // merge the object attributes with the request attributes without overwriting
+    // This will recover existing links, for instance
+    if let Ok(object_attributes) = object.attributes() {
+        attributes.merge(object_attributes, false);
+    }
+    // If AlwaysSensitive not explicitly set, default it to Sensitive value at creation time
+    if attributes.always_sensitive.is_none() {
+        attributes.always_sensitive = attributes.sensitive;
+    }
+
+    // If the key is not wrapped and not a Covercrypt Key, try to parse it as an OpenSSL object and
+    // import it as a PKCS8
+    // TODO: add Covercrypt keys when support for SPKI is added
+    // TODO: https://github.com/Cosmian/cover_crypt/issues/118
+    {
+        let object_key_block = object.key_block()?;
+        if object_key_block.key_wrapping_data.is_none()
+            && object_key_block.cryptographic_algorithm != Some(CryptographicAlgorithm::CoverCrypt)
+        {
+            object = openssl_public_key_to_kmip(
+                &kmip_public_key_to_openssl(&object)?,
+                KeyFormatType::PKCS8,
+                attributes.cryptographic_usage_mask,
+            )?;
+            // Merge the correct cryptographic attributes in the attributes if present
+            if let Ok(obj_attrs) = object.attributes() {
+                attributes.merge(obj_attrs, true);
+            }
+            // If the client supplied richer cryptographic parameters (e.g., PSS/hash),
+            // overlay them so they are preserved for future verify operations when request CP is omitted.
+            if let Some(orig) = original_cp {
+                let merged = match attributes.cryptographic_parameters.clone() {
+                    Some(mut existing) => {
+                        if existing.padding_method.is_none() {
+                            existing.padding_method = orig.padding_method;
+                        }
+                        if existing.hashing_algorithm.is_none() {
+                            existing.hashing_algorithm = orig.hashing_algorithm;
+                        }
+                        if existing.digital_signature_algorithm.is_none() {
+                            existing.digital_signature_algorithm = orig.digital_signature_algorithm;
+                        }
+                        if existing.cryptographic_algorithm.is_none() {
+                            existing.cryptographic_algorithm = orig.cryptographic_algorithm;
+                        }
+                        if existing.mask_generator.is_none() {
+                            existing.mask_generator = orig.mask_generator;
+                        }
+                        if existing.mask_generator_hashing_algorithm.is_none() {
+                            existing.mask_generator_hashing_algorithm =
+                                orig.mask_generator_hashing_algorithm;
+                        }
+                        if existing.p_source.is_none() && orig.p_source.is_some() {
+                            existing.p_source = orig.p_source;
+                        }
+                        Some(existing)
+                    }
+                    None => Some(orig),
+                };
+                attributes.cryptographic_parameters = merged;
+            }
+        }
+    }
+
+    #[cfg(feature = "non-fips")]
+    // In non-FIPS mode, if no CryptographicUsageMask has been specified,
+    // default to Unrestricted.
+    if attributes.cryptographic_usage_mask.is_none() {
+        attributes.cryptographic_usage_mask = Some(CryptographicUsageMask::Unrestricted);
+    }
+    // set the tags in the attributes
+    attributes.set_tags(kms.vendor_id(), tags.clone())?;
+    // set the unique identifier
+    attributes.unique_identifier = Some(UniqueIdentifier::TextString(uid.clone()));
+
+    // Ensure InitialDate is set for imported public keys
+    if attributes.initial_date.is_none() {
+        attributes.initial_date = Some(time_normalize()?);
+    }
+
+    // Replace updated attributes in the object structure.
+    if let Ok(key_block) = object.key_block_mut() {
+        if let Some(KeyValue::Structure {
+            attributes: attrs, ..
+        }) = key_block.key_value.as_mut()
+        {
+            *attrs = Some(attributes.clone());
+        }
+    }
+
+    // Wrap the object if requested by the user or on the server params
+    Box::pin(wrap_and_cache(
+        kms,
+        user,
+        &UniqueIdentifier::TextString(uid.clone()),
+        &mut object,
+    ))
+    .await?;
+
+    Ok((
+        uid.clone(),
+        vec![single_operation(
+            tags,
+            replace_existing,
+            object,
+            attributes,
+            uid,
+        )],
+    ))
+}
+
+pub(super) async fn process_private_key(
+    kms: &KMS,
+    request: Import,
+    user: &crate::middlewares::AuthenticatedUser,
+) -> Result<(String, Vec<AtomicOperation>), KmsError> {
+    // Whether the object will be replaced if it already exists.
+    let replace_existing = request.replace_existing.unwrap_or(false);
+
+    // Process based on the key block type.
+    let mut object = request.object;
+    if request.key_wrap_type == Some(KeyWrapType::NotWrapped) {
+        unwrap_object(&mut object, kms, user).await?;
+    }
+
+    // PKCS12 has its own processing
+    if object.key_block()?.key_format_type == KeyFormatType::PKCS12 {
+        // PKCS#12 contains more than just a private key, and performs specific processing
+        return Box::pin(process_pkcs12(
+            kms,
+            user,
+            &request.unique_identifier,
+            object,
+            request.attributes,
+            replace_existing,
+        ))
+        .await;
+    }
+
+    // Tag the object as a private key
+    let mut tags = recover_tags(kms.vendor_id(), &request.attributes, &object);
+    tags.insert(SYSTEM_TAG_PRIVATE_KEY.to_owned());
+
+    // Set the unique identifier, if not provided, generate a new one
+    let uid = match request.unique_identifier.to_string() {
+        uid if uid.is_empty() => Uuid::new_v4().to_string(),
+        uid => uid,
+    };
+
+    // Recover user tags and original cryptographic parameters provided by the client.
+    let mut attributes = request.attributes;
+    // Preserve Fresh requested by client; some merges/conversions may drop it
+    let requested_fresh = attributes.fresh;
+    let original_cp = attributes.cryptographic_parameters.clone();
+    // merge the object attributes with the request attributes without overwriting
+    // this will recover exiting links for instance
+    if let Ok(object_attributes) = object.key_block()?.attributes() {
+        attributes.merge(object_attributes, false);
+    }
+
+    // If the key is not wrapped and not a Covercrypt Key, try to parse it as an OpenSSL object and
+    // import it as a PKCS8
+    // TODO: remove Covercrypt keys from this exception when support for PKCS#8 is added
+    // TODO: https://github.com/Cosmian/cover_crypt/issues/118
+    {
+        let object_key_block = object.key_block()?;
+        if object_key_block.key_wrapping_data.is_none()
+            && object_key_block.cryptographic_algorithm != Some(CryptographicAlgorithm::CoverCrypt)
+        {
+            // Skip OpenSSL re-encoding for Transparent DSA private keys; retain original structure.
+            if object_key_block.key_format_type != KeyFormatType::TransparentDSAPrivateKey {
+                object = openssl_private_key_to_kmip(
+                    &kmip_private_key_to_openssl(&object)?,
+                    KeyFormatType::PKCS8,
+                    attributes.cryptographic_usage_mask,
+                )?;
+                // Merge the correct cryptographic attributes in the attributes (overwriting to ensure consistency) if present
+                if let Ok(obj_attrs) = object.attributes() {
+                    attributes.merge(obj_attrs, true);
+                }
+            }
+            // If the client supplied richer cryptographic parameters (e.g., OAEP padding/hash/mgf1/label),
+            // overlay them so they are preserved for future decrypt operations when request CP is omitted.
+            // This is mandatory for tests "CS-AC - Cryptographic Service - Asymmetric Cryptography"
+            if let Some(orig) = original_cp {
+                let merged = match attributes.cryptographic_parameters.clone() {
+                    Some(mut existing) => {
+                        if existing.padding_method.is_none() {
+                            existing.padding_method = orig.padding_method;
+                        }
+                        if existing.hashing_algorithm.is_none() {
+                            existing.hashing_algorithm = orig.hashing_algorithm;
+                        }
+                        if existing.mask_generator.is_none() {
+                            existing.mask_generator = orig.mask_generator;
+                        }
+                        if existing.mask_generator_hashing_algorithm.is_none() {
+                            existing.mask_generator_hashing_algorithm =
+                                orig.mask_generator_hashing_algorithm;
+                        }
+                        if existing.p_source.is_none() && orig.p_source.is_some() {
+                            existing.p_source = orig.p_source;
+                        }
+                        if existing.block_cipher_mode.is_none() {
+                            existing.block_cipher_mode = orig.block_cipher_mode;
+                        }
+                        if existing.trailer_field.is_none() {
+                            existing.trailer_field = orig.trailer_field;
+                        }
+                        if existing.key_role_type.is_none() {
+                            existing.key_role_type = orig.key_role_type;
+                        }
+                        if existing.digital_signature_algorithm.is_none() {
+                            existing.digital_signature_algorithm = orig.digital_signature_algorithm;
+                        }
+                        if existing.random_iv.is_none() {
+                            existing.random_iv = orig.random_iv;
+                        }
+                        if existing.iv_length.is_none() {
+                            existing.iv_length = orig.iv_length;
+                        }
+                        if existing.tag_length.is_none() {
+                            existing.tag_length = orig.tag_length;
+                        }
+                        if existing.fixed_field_length.is_none() {
+                            existing.fixed_field_length = orig.fixed_field_length;
+                        }
+                        if existing.invocation_field_length.is_none() {
+                            existing.invocation_field_length = orig.invocation_field_length;
+                        }
+                        if existing.counter_length.is_none() {
+                            existing.counter_length = orig.counter_length;
+                        }
+                        if existing.initial_counter_value.is_none() {
+                            existing.initial_counter_value = orig.initial_counter_value;
+                        }
+                        if existing.salt_length.is_none() {
+                            existing.salt_length = orig.salt_length;
+                        }
+                        Some(existing)
+                    }
+                    None => Some(orig),
+                };
+                attributes.cryptographic_parameters = merged;
+            }
+        }
+    }
+
+    // If Fresh was provided by the client and is currently unset, restore it
+    if attributes.fresh.is_none() {
+        attributes.fresh = requested_fresh;
+    }
+
+    #[cfg(feature = "non-fips")]
+    // In non-FIPS mode, if no CryptographicUsageMask has been specified,
+    // default to Unrestricted.
+    if attributes.cryptographic_usage_mask.is_none() {
+        attributes.cryptographic_usage_mask = Some(CryptographicUsageMask::Unrestricted);
+    }
+    // set the tags in the attributes
+    attributes.set_tags(kms.vendor_id(), tags.clone())?;
+    // set the unique identifier
+    attributes.unique_identifier = Some(UniqueIdentifier::TextString(uid.clone()));
+
+    // Ensure InitialDate is set for imported private keys
+    if attributes.initial_date.is_none() {
+        attributes.initial_date = Some(time_normalize()?);
+    }
+
+    // Replace updated attributes in the object structure if the object is not wrapped.
+    if let Ok(key_block) = object.key_block_mut() {
+        if let Some(KeyValue::Structure {
+            attributes: attrs, ..
+        }) = key_block.key_value.as_mut()
+        {
+            *attrs = Some(attributes.clone());
+        }
+    }
+
+    // Wrap the object if requested by the user or on the server params
+    Box::pin(wrap_and_cache(
+        kms,
+        user,
+        &UniqueIdentifier::TextString(uid.clone()),
+        &mut object,
+    ))
+    .await?;
+
+    Ok((
+        uid.clone(),
+        vec![single_operation(
+            tags,
+            replace_existing,
+            object,
+            attributes,
+            uid,
+        )],
+    ))
+}
+
+fn single_operation(
+    tags: HashSet<String>,
+    replace_existing: bool,
+    object: Object,
+    attributes: Attributes,
+    uid: String,
+) -> AtomicOperation {
+    // Sync the Object::Attributes with input Attributes
+    let mut object = object;
+    if let Ok(object_attributes) = object.attributes_mut() {
+        object_attributes.clone_from(&attributes);
+    }
+    // Use the state from attributes, defaulting to PreActive if not set
+    let state = attributes.state.unwrap_or(State::PreActive);
+    if replace_existing {
+        AtomicOperation::Upsert((uid, object, attributes, Some(tags), state))
+    } else {
+        AtomicOperation::Create((uid, object, attributes, tags))
+    }
+}
+
+async fn process_pkcs12(
+    kms: &KMS,
+    user: &crate::middlewares::AuthenticatedUser,
+    unique_identifier: &UniqueIdentifier,
+    object: Object,
+    request_attributes: Attributes,
+    replace_existing: bool,
+) -> Result<(String, Vec<AtomicOperation>), KmsError> {
+    trace!("Processing PKCS12 import");
+    // recover the PKCS#12 bytes from the object
+    let pkcs12_bytes = match object {
+        Object::PrivateKey(PrivateKey { key_block }) => key_block.pkcs_der_bytes()?,
+        _ => kms_bail!("The PKCS12 object is not correctly formatted"),
+    };
+    let user_tags = request_attributes.get_tags(kms.vendor_id());
+
+    // recover the password from the attributes
+    let password = request_attributes
+        .get_link(LinkType::PKCS12PasswordLink)
+        .map(|l| l.to_string())
+        .unwrap_or_default();
+    // remove the password from the attributes
+    let mut request_attributes = request_attributes;
+    request_attributes.remove_link(LinkType::PKCS12PasswordLink);
+
+    // parse the PKCS12
+    let pkcs12_parser = openssl::pkcs12::Pkcs12::from_der(&pkcs12_bytes)?;
+    let pkcs12 = pkcs12_parser.parse2(&password).map_err(|e| {
+        KmsError::Certificate(format!(
+            "Unable to parse PKCS12 file: (bad/missing password?). {e:?}"
+        ))
+    })?;
+    trace!("PKCS12 parsed successfully");
+
+    // build the leaf certificate id
+    let leaf_certificate_id = match unique_identifier.to_string() {
+        uid if uid.is_empty() => Uuid::new_v4().to_string(),
+        uid => uid,
+    };
+    // Build the private key ID
+    let private_key_id = format!("{leaf_certificate_id}{SYSTEM_TAG_PRIVATE_KEY}");
+
+    // First, build the tuples (id, Object) for the private key, the leaf certificate
+    // and the chain certificates
+
+    // build the private key
+    let mut private_key = {
+        let openssl_sk = pkcs12.pkey.ok_or_else(|| {
+            KmsError::InvalidRequest("Private key not found in PKCS12".to_owned())
+        })?;
+        let mut private_key = openssl_private_key_to_kmip(
+            &openssl_sk,
+            KeyFormatType::PKCS8,
+            request_attributes.cryptographic_usage_mask,
+        )?;
+        let mut attributes = request_attributes.clone();
+        // merge the object attributes with the request attributes; overwrite with the correct cryptographic parameters
+        if let Ok(object_attributes) = private_key.key_block()?.attributes() {
+            attributes.merge(object_attributes, true);
+        }
+        // create the private key tags
+        let mut private_key_tags = user_tags.clone();
+        private_key_tags.insert(SYSTEM_TAG_PRIVATE_KEY.to_owned());
+        // set tags in the attributes
+        attributes.set_tags(kms.vendor_id(), private_key_tags.clone())?;
+        // Ensure InitialDate is set for PKCS#12-derived private key
+        if attributes.initial_date.is_none() {
+            attributes.initial_date = Some(time_normalize()?);
+        }
+        // set the updated attributes on the key
+        if let Some(KeyValue::Structure {
+            attributes: attrs, ..
+        }) = private_key.key_block_mut()?.key_value.as_mut()
+        {
+            *attrs = Some(attributes);
+        }
+        private_key
+    };
+    trace!("Private key extracted from PKCS12");
+
+    // Extract the X509 certificate once to avoid multiple moves
+    let openssl_cert = pkcs12.cert.ok_or_else(|| {
+        KmsError::InvalidRequest("X509 certificate not found in PKCS12".to_owned())
+    })?;
+
+    // build the leaf certificate
+    let (leaf_certificate, leaf_certificate_attributes) = {
+        // convert to KMIP
+        let leaf_certificate = openssl_certificate_to_kmip(&openssl_cert)?;
+
+        (
+            leaf_certificate,
+            openssl_x509_to_certificate_attributes(&openssl_cert),
+        )
+    };
+    trace!("Leaf certificate extracted from PKCS12");
+
+    // Build the public key ID
+    let public_key_id = format!("{leaf_certificate_id}{SYSTEM_TAG_PUBLIC_KEY}");
+
+    // build the public key from the X509 certificate
+    let public_key = {
+        // Get public key from X509 certificate
+        let openssl_public_key = openssl_cert.public_key()?;
+
+        // convert to KMIP
+        let mut public_key = openssl_public_key_to_kmip(
+            &openssl_public_key,
+            KeyFormatType::PKCS8,
+            request_attributes.cryptographic_usage_mask,
+        )?;
+
+        let mut attributes = request_attributes.clone();
+        // merge the object attributes with the request attributes; overwrite with the correct cryptographic parameters
+        if let Ok(object_attributes) = public_key.key_block()?.attributes() {
+            attributes.merge(object_attributes, true);
+        }
+        attributes.set_link(
+            LinkType::PrivateKeyLink,
+            LinkedObjectIdentifier::TextString(private_key_id.clone()),
+        );
+
+        // create the public key tags
+        let mut public_key_tags = user_tags.clone();
+        public_key_tags.insert(SYSTEM_TAG_PUBLIC_KEY.to_owned());
+        // set tags in the attributes
+        attributes.set_tags(kms.vendor_id(), public_key_tags.clone())?;
+        // set the updated attributes on the key
+        if let Some(KeyValue::Structure {
+            attributes: attrs, ..
+        }) = public_key.key_block_mut()?.key_value.as_mut()
+        {
+            // Ensure InitialDate is set for PKCS#12-derived public key
+            if attributes.initial_date.is_none() {
+                attributes.initial_date = Some(time_normalize()?);
+            }
+            *attrs = Some(attributes);
+        }
+
+        public_key
+    };
+    trace!("Public key extracted from PKCS12");
+
+    // build the chain if any (the chain is optional)
+    let mut chain: Vec<(String, Object, CertificateAttributes)> = Vec::new();
+    if let Some(cas) = pkcs12.ca {
+        // import the cas
+        for openssl_cert in cas {
+            // convert to KMIP
+            let chain_certificate = openssl_certificate_to_kmip(&openssl_cert)?;
+
+            chain.push((
+                Uuid::new_v4().to_string(),
+                chain_certificate,
+                openssl_x509_to_certificate_attributes(&openssl_cert),
+            ));
+        }
+    }
+
+    debug!(
+        "Importing PKCS12: private_key_id={:?}, leaf_certificate_id={:?}, chain={:?}",
+        private_key_id,
+        leaf_certificate_id,
+        chain.iter().map(|(id, _, _)| id).collect::<Vec<_>>()
+    );
+
+    // Stage 2: update the attributes and tags
+    // and create the corresponding operations
+    //
+    let mut operations = Vec::with_capacity(2 + chain.len());
+
+    // add link to certificate in the private key attributes
+    if let Some(KeyValue::Structure { attributes, .. }) =
+        private_key.key_block_mut()?.key_value.as_mut()
+    {
+        let attributes = attributes.get_or_insert(Attributes::default());
+        // Note: it is unclear what link type should be used here according to KMIP
+        // CertificateLink seems to be for public key only, and there is no description
+        // for PKCS12CertificateLink
+        attributes.set_link(
+            LinkType::PKCS12CertificateLink,
+            LinkedObjectIdentifier::TextString(leaf_certificate_id.clone()),
+        );
+    }
+    trace!("Private key linked to leaf certificate");
+
+    // Keep private key attributes before wrapping/inserting in DB
+    let private_key_attributes = private_key.attributes()?.clone();
+
+    // Wrap the private key if requested by the user or on the server params
+    Box::pin(wrap_and_cache(
+        kms,
+        user,
+        &UniqueIdentifier::TextString(private_key_id.clone()),
+        &mut private_key,
+    ))
+    .await?;
+    trace!("Private key wrapped and cached");
+
+    // Create an operation to set the private key
+    operations.push(single_operation(
+        private_key_attributes.get_tags(kms.vendor_id()),
+        replace_existing,
+        private_key,
+        private_key_attributes,
+        private_key_id.clone(),
+    ));
+    trace!("Private key operation created");
+
+    // Create an operation to set the public key
+    let public_key_attributes = public_key.attributes()?.clone();
+    operations.push(single_operation(
+        public_key_attributes.get_tags(kms.vendor_id()),
+        replace_existing,
+        public_key,
+        public_key_attributes,
+        public_key_id.clone(),
+    ));
+
+    let mut leaf_attributes = request_attributes.clone();
+    // merge the object attributes with the request attributes; overwrite with the correct cryptographic parameters
+    leaf_attributes.merge(
+        &Attributes {
+            certificate_type: Some(CertificateType::X509),
+            key_format_type: Some(KeyFormatType::X509),
+            object_type: Some(ObjectType::Certificate),
+            unique_identifier: Some(UniqueIdentifier::TextString(leaf_certificate_id.clone())),
+            certificate_attributes: Some(leaf_certificate_attributes),
+            ..Attributes::default()
+        },
+        true,
+    );
+    // Ensure InitialDate is set for PKCS#12-derived leaf certificate
+    if leaf_attributes.initial_date.is_none() {
+        leaf_attributes.initial_date = Some(time_normalize()?);
+    }
+    // certificate tags
+    let mut leaf_tags = user_tags.clone();
+    leaf_tags.insert(SYSTEM_TAG_CERTIFICATE.to_owned());
+    leaf_attributes.set_tags(kms.vendor_id(), leaf_tags)?;
+
+    // Add links to the leaf certificate
+    // add private key link to certificate
+    // (the KMIP spec is unclear whether there should be a LinkType::PrivateKeyLink)
+    leaf_attributes.set_link(
+        LinkType::PrivateKeyLink,
+        LinkedObjectIdentifier::TextString(private_key_id.clone()),
+    );
+    // Add public key link to certificate
+    leaf_attributes.set_link(
+        LinkType::PublicKeyLink,
+        LinkedObjectIdentifier::TextString(public_key_id.clone()),
+    );
+
+    // add parent link to certificate
+    // (according to the KMIP spec, this would be LinkType::CertificateLink)
+    if let Some((parent_id, _, _)) = chain.first() {
+        leaf_attributes.set_link(
+            LinkType::CertificateLink,
+            LinkedObjectIdentifier::TextString(parent_id.clone()),
+        );
+    }
+
+    debug!(
+        "Importing leaf certificate with attributes: {}",
+        leaf_attributes
+    );
+
+    operations.push(single_operation(
+        leaf_attributes.get_tags(kms.vendor_id()),
+        replace_existing,
+        leaf_certificate,
+        leaf_attributes,
+        leaf_certificate_id,
+    ));
+
+    let mut parent_certificate_id: Option<String> = None;
+    for (chain_certificate_uid, chain_certificate, chain_certificate_attributes) in
+        chain.into_iter().rev()
+    // reverse the chain to have the root first
+    {
+        let mut chain_attributes = request_attributes.clone();
+        // Add links to the chain certificate
+        chain_attributes.merge(
+            &Attributes {
+                certificate_type: Some(CertificateType::X509),
+                key_format_type: Some(KeyFormatType::X509),
+                object_type: Some(ObjectType::Certificate),
+                unique_identifier: Some(UniqueIdentifier::TextString(
+                    chain_certificate_uid.clone(),
+                )),
+                certificate_attributes: Some(chain_certificate_attributes),
+                ..Attributes::default()
+            },
+            true,
+        );
+        // Ensure InitialDate is set for PKCS#12-derived chain certificate
+        if chain_attributes.initial_date.is_none() {
+            chain_attributes.initial_date = Some(time_normalize()?);
+        }
+        // certificate tags
+        let mut chain_tags = user_tags.clone();
+        chain_tags.insert(SYSTEM_TAG_CERTIFICATE.to_owned());
+        chain_attributes.set_tags(kms.vendor_id(), chain_tags)?;
+
+        if let Some(parent_certificate_id) = parent_certificate_id {
+            // add parent link to certificate
+            // (according to the KMIP spec, this would be LinkType::CertificateLink)
+            chain_attributes.set_link(
+                LinkType::CertificateLink,
+                LinkedObjectIdentifier::TextString(parent_certificate_id.clone()),
+            );
+        }
+        operations.push(single_operation(
+            chain_attributes.get_tags(kms.vendor_id()),
+            true,
+            chain_certificate,
+            chain_attributes,
+            chain_certificate_uid.clone(),
+        ));
+        parent_certificate_id = Some(chain_certificate_uid);
+    }
+
+    // return the private key
+    Ok((private_key_id, operations))
+}
+
+pub(super) async fn process_secret_data(
+    kms: &KMS,
+    request: Import,
+    user: &crate::middlewares::AuthenticatedUser,
+) -> Result<(String, Vec<AtomicOperation>), KmsError> {
+    trace!("import secret_data: uid={}", request.unique_identifier);
+    // check if the object will be replaced if it already exists
+    let replace_existing = request.replace_existing.unwrap_or(false);
+
+    // Generate a new UID if none is provided.
+    let uid = match request.unique_identifier.to_string() {
+        uid if uid.is_empty() => Uuid::new_v4().to_string(),
+        uid => uid,
+    };
+
+    let mut object = request.object;
+    // Unwrap the Object if required.
+    if request.key_wrap_type == Some(KeyWrapType::NotWrapped) {
+        unwrap_object(&mut object, kms, user).await?;
+    }
+
+    // Tag the object as a secret data
+    let mut tags = recover_tags(kms.vendor_id(), &request.attributes, &object);
+    tags.insert(SYSTEM_TAG_SECRET_DATA.to_owned());
+
+    // Request attributes will hold the final attributes of the object.
+    let mut attributes = request.attributes;
+    // force the object type to be SecretData
+    attributes.object_type = Some(ObjectType::SecretData);
+    // set the unique identifier
+    attributes.unique_identifier = Some(UniqueIdentifier::TextString(uid.clone()));
+
+    // set the tags in the attributes
+    attributes.set_tags(kms.vendor_id(), tags.clone())?;
+    // merge the object attributes with the request attributes without overwriting
+    // This will recover existing links, for instance
+    if let Ok(object_attributes) = object.key_block()?.attributes() {
+        attributes.merge(object_attributes, false);
+    }
+
+    // Ensure InitialDate is set for imported secret data
+    if attributes.initial_date.is_none() {
+        attributes.initial_date = Some(time_normalize()?);
+    }
+
+    // force the usage mask to unrestricted if not in FIPS mode
+    #[cfg(feature = "non-fips")]
+    // In non-FIPS mode, if no CryptographicUsageMask has been specified,
+    // default to Unrestricted.
+    if attributes.cryptographic_usage_mask.is_none() {
+        attributes.set_cryptographic_usage_mask(Some(CryptographicUsageMask::Unrestricted));
+    }
+
+    // Replace updated attributes in the object structure.
+    if let Ok(key_block) = object.key_block_mut() {
+        if let Some(KeyValue::Structure {
+            attributes: attrs, ..
+        }) = key_block.key_value.as_mut()
+        {
+            *attrs = Some(attributes.clone());
+        }
+    }
+
+    // Wrap the object if requested by the user or on the server params
+    Box::pin(wrap_and_cache(
+        kms,
+        user,
+        &UniqueIdentifier::TextString(uid.clone()),
+        &mut object,
+    ))
+    .await?;
+
+    Ok((
+        uid.clone(),
+        vec![single_operation(
+            tags,
+            replace_existing,
+            object,
+            attributes,
+            uid,
+        )],
+    ))
+}
+
+pub(super) fn process_opaque_object(
+    vendor_id: &str,
+    request: Import,
+) -> Result<(String, Vec<AtomicOperation>), KmsError> {
+    trace!("import opaque_object: uid={}", request.unique_identifier);
+    // check if the object will be replaced if it already exists
+    let replace_existing = request.replace_existing.unwrap_or(false);
+
+    // Generate a new UID if none is provided.
+    let uid = match request.unique_identifier.to_string() {
+        uid if uid.is_empty() => Uuid::new_v4().to_string(),
+        uid => uid,
+    };
+
+    // Tag the object as a opaque object
+    let mut tags = recover_tags(vendor_id, &request.attributes, &request.object);
+    tags.insert(SYSTEM_TAG_OPAQUE_OBJECT.to_owned());
+
+    // Request attributes will hold the final attributes of the object.
+    let mut attributes = request.attributes;
+    // force the object type to be OpaqueObject
+    attributes.object_type = Some(ObjectType::OpaqueObject);
+    // set the unique identifier
+    attributes.unique_identifier = Some(UniqueIdentifier::TextString(uid.clone()));
+
+    // set the tags in the attributes
+    attributes.set_tags(vendor_id, tags.clone())?;
+
+    Ok((
+        uid.clone(),
+        vec![single_operation(
+            tags,
+            replace_existing,
+            request.object,
+            attributes,
+            uid,
+        )],
+    ))
+}
+

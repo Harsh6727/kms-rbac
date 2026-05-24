@@ -1,0 +1,11 @@
+[
+  {
+    "name": "kms-custom-test",
+    "description": null,
+    "operations": [
+      "Create",
+      "Sign",
+      "SignatureVerify"
+    ]
+  }
+]
