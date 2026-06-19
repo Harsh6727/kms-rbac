@@ -63,7 +63,7 @@ jobs:
             stalled-download-timeout = 15
             narinfo-cache-negative-ttl = 0
 
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
 
@@ -160,7 +160,7 @@ jobs:
             stalled-download-timeout = 15
             narinfo-cache-negative-ttl = 0
 
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           submodules: recursive
 
